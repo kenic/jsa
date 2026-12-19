@@ -22,6 +22,7 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
+from http.client import RemoteDisconnected
 from pathlib import Path
 
 import feedparser
@@ -60,9 +61,19 @@ def save_state(state: dict) -> None:
 # ---------- フィード取得 ----------
 
 def fetch_entries() -> list[dict]:
-    feed = feedparser.parse(FEED_URL, agent=USER_AGENT)
-    if feed.bozo and not feed.entries:
-        raise RuntimeError(f"フィードの取得に失敗しました: {feed.bozo_exception}")
+    for attempt in range(1, 4):
+        try:
+            feed = feedparser.parse(FEED_URL, agent=USER_AGENT)
+            break
+        except RemoteDisconnected as ex:
+            if attempt == 3:
+                raise RuntimeError("接続が切断されました（3回試行）") from ex
+            print(f"RSS接続が切断されました。再試行します（{attempt}/2）", file=sys.stderr)
+            time.sleep(2 ** (attempt - 1))
+    if feed.get("status", 200) >= 400:
+        raise RuntimeError(f"HTTP {feed.status}")
+    if (feed.bozo and not feed.entries) or not feed.version:
+        raise RuntimeError(f"有効なRSSを確認できません: {feed.get('bozo_exception', '形式不明')}")
 
     articles = []
     for e in feed.entries:
@@ -190,7 +201,11 @@ def main() -> int:
 
     state = load_state()
     posted = state.setdefault("posted", {})
-    articles = fetch_entries()
+    try:
+        articles = fetch_entries()
+    except (OSError, RuntimeError) as ex:
+        print(f"J-STAGE RSSの取得に失敗しました: {ex}", file=sys.stderr)
+        return 1
     new = [a for a in articles if a["key"] not in posted]
     print(f"フィード {len(articles)} 件 / 未投稿 {len(new)} 件")
 
@@ -208,13 +223,18 @@ def main() -> int:
         return 1
 
     # 編集後記などは投稿せず、投稿済み扱いにする
+    unfiltered_count = len(new)
     for a in [a for a in new if a["skip"]]:
         print(f"スキップ: {a['title']}")
         if not args.dry_run:
             posted[a["key"]] = {"title": a["title"], "at": now, "skipped": True}
     new = [a for a in new if not a["skip"]]
-    if not args.dry_run:
+    if not args.dry_run and len(new) < unfiltered_count:
         save_state(state)
+
+    if not new:
+        print("新着記事がありません")
+        return 0
 
     targets = new[:MAX_POSTS]
     client = None if args.dry_run else make_client()
